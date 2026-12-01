@@ -276,6 +276,25 @@ def run_release_changefile(spark, p: Params, plan: dict) -> dict:
         raise
 
 
+def compare_counts(changefile: dict, applied: dict) -> str:
+    """One line comparing the changefile's A/U/D counts with what the MERGE applied."""
+    keys = ("added", "updated", "deleted")
+    cf = "/".join(str(changefile[k]) for k in keys)
+    got = "/".join(str(applied.get(k)) for k in keys)
+    same = all(changefile[k] == applied.get(k) for k in keys)
+    return f"changefile A/U/D {cf} vs MERGE {got}: " + ("reconciled" if same else "MISMATCH")
+
+
+def reconcile_note(spark, p: Params, label: dict, applied: dict) -> str | None:
+    """After a MERGE fallback, compare the changefile (if it is readable and at this release) with what was applied."""
+    try:
+        state = changefile_state(spark, p, p.release_version, main_marker_time(spark, p, label["source_delta_version"]))
+        counts = gate_changefile(read_changefile(spark, p, state["version"]), state)
+    except Exception:  # noqa: BLE001 - nothing to compare with; the fallback reason already says why
+        return None
+    return compare_counts(counts, applied)
+
+
 def run_release_auto(spark, p: Params) -> dict:
     """Changefile first; undo and fall back to the hash-diff MERGE on any problem."""
     plan = rel.plan_release(spark, p)
@@ -294,5 +313,9 @@ def run_release_auto(spark, p: Params) -> dict:
     if spark.table(p.release_log).filter(f"release_version = '{p.release_version}'").limit(1).count():
         rel.rollback_release(spark, p)
     out = rel.run_release(spark, replace(p, method="MERGE", fallback_reason=reason[:500]))
-    out["fallback_reason"] = reason[:500]  # surfaced so the job can alert on it (see cli.changefile_alerts)
+    note = reconcile_note(spark, p, plan["label"], out.get("counts") or {})
+    if note:
+        reason = f"{reason} | {note}"
+        rel._log_update(spark, p, fallback_reason=reason[:900])
+    out["fallback_reason"] = reason[:900]  # surfaced so the job can alert on it (see cli.changefile_alerts)
     return out

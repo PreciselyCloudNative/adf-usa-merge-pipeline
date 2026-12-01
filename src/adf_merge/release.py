@@ -78,6 +78,7 @@ class Params:
 # ---------------------------------------------------------------------------------------------
 
 
+TIME_TRAVEL_EXPIRED = "DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION"
 BASELINE_STATUS = "BASELINE"
 FIRST_RELEASE_SEQ = 1
 
@@ -375,6 +376,55 @@ def validate(spark, p: Params, seq: int, label: dict, src_h=None) -> dict:
     return {"counts": counts, "expected": expected, "problems": problems, "row_count": cur_fp[0]}
 
 
+def rebuild_previous_state(spark, p: Params, seq: int, prev: dict) -> None:
+    """Put adf_usa_current back to the state before release `seq` WITHOUT time travel (not first release).
+
+    The vendor vacuums old versions of the share, and our own table keeps 7 days, so a re-marked release can be older
+    than the RESTORE target. Everything needed is in our tables:
+        rows UPDATED/DELETED by the release -> their previous live version is in adf_usa_history (valid_to_seq = seq)
+        rows ADDED by the release           -> deleted again
+        rows ADDED again after a delete     -> the tombstone comes back from the change log (the earlier DELETED row)
+    Verified by the live row count matching the previous release's; on any failure the table is restored to the
+    version it had when this started (our own, recent version) and the error is raised.
+    """
+    cur = p.current
+    n = lambda where, t=cur: spark.table(t).filter(where).count()  # noqa: E731
+    in_release = f"release_seq = {seq}"
+    need_history = n(f"{in_release} AND status IN ('UPDATED', 'DELETED')")
+    have_history = n(f"valid_to_seq = {seq}", p.history)
+    if need_history != have_history:
+        raise GateError(f"cannot rebuild before release_seq {seq}: history has {have_history} superseded versions, "
+                        f"the release changed {need_history}")
+    reappeared = n(f"{in_release} AND reappeared")
+    tomb_sql = f"""SELECT {KEY_COLUMN}, release_version, release_seq, changed_at FROM (
+  SELECT cl.{KEY_COLUMN}, cl.release_version, cl.release_seq, cl.changed_at,
+         row_number() OVER (PARTITION BY cl.{KEY_COLUMN} ORDER BY cl.release_seq DESC) rn
+  FROM {p.change_log} cl JOIN (SELECT {KEY_COLUMN} FROM {cur} WHERE {in_release} AND reappeared) k USING ({KEY_COLUMN})
+  WHERE cl.release_seq < {seq} AND cl.change_type = 'DELETED') WHERE rn = 1"""
+    if reappeared and spark.sql(tomb_sql).count() != reappeared:
+        raise GateError(f"cannot rebuild before release_seq {seq}: no earlier DELETED change-log row for some of the "
+                        f"{reappeared} re-added keys")
+    pre_version = latest_version(spark, cur)
+    try:
+        cols = ", ".join(f"{c} = h.{c}" for c in ARCHIVE_COLUMNS if c != KEY_COLUMN)
+        spark.sql(f"""MERGE INTO {cur} t USING (SELECT * FROM {p.history} WHERE valid_to_seq = {seq}) h
+ON t.{KEY_COLUMN} = h.{KEY_COLUMN} WHEN MATCHED THEN UPDATE SET {cols}""")
+        if reappeared:
+            m = merge_parts(p, seq)
+            spark.sql(f"""MERGE INTO {cur} t USING ({tomb_sql}) r ON t.{KEY_COLUMN} = r.{KEY_COLUMN}
+WHEN MATCHED THEN UPDATE SET {m['null_attrs']}, row_hash = NULL, status = 'DELETED', reappeared = false,
+  release_version = r.release_version, release_seq = r.release_seq, changed_at = r.changed_at,
+  hash_spec_version = {HASH_SPEC_VERSION}""")
+        spark.sql(f"DELETE FROM {cur} WHERE release_seq >= {seq}")  # what is left was ADDED by this release
+        live = n("status <> 'DELETED'")
+        if prev.get("source_row_count") is not None and live != prev["source_row_count"]:
+            raise GateError(f"rebuild before release_seq {seq}: {live} live rows, release_seq {seq - 1} had "
+                            f"{prev['source_row_count']}")
+    except Exception:
+        spark.sql(f"RESTORE TABLE {cur} TO VERSION AS OF {pre_version}")
+        raise
+
+
 def rollback_release(spark, p: Params) -> dict:
     """Undo the newest release: RESTORE current to the previous release's pointer, drop its change-log rows.
 
@@ -394,19 +444,29 @@ def rollback_release(spark, p: Params) -> dict:
     if not first and (not prev or prev["current_table_version"] is None):
         raise GateError(f"no rollback pointer: release_seq {seq - 1} is missing or has no current_table_version")
     restored = False
+    method = "RESTORE"
     if spark.table(p.current).filter(f"release_seq >= {seq}").limit(1).count():
         if first:
             # The pre-release state is an empty table. DELETE (not TRUNCATE) keeps the Delta history, so the old
             # contents stay recoverable with RESTORE until VACUUM.
             spark.sql(f"DELETE FROM {p.current} WHERE release_seq >= {seq}")
         else:
-            spark.sql(f"RESTORE TABLE {p.current} TO VERSION AS OF {prev['current_table_version']}")
+            try:
+                spark.sql(f"RESTORE TABLE {p.current} TO VERSION AS OF {prev['current_table_version']}")
+            except Exception as e:  # noqa: BLE001
+                if TIME_TRAVEL_EXPIRED not in str(e):
+                    raise
+                # Our own table no longer keeps that version (the vendor re-marked an old release): rebuild the
+                # previous state from the history and change log instead of time travel.
+                rebuild_previous_state(spark, p, seq, prev)
+                method = "REBUILD"
         restored = True
     spark.sql(f"DELETE FROM {p.change_log} WHERE release_seq >= {seq}")
     spark.sql(f"DELETE FROM {p.history} WHERE valid_to_seq >= {seq}")
     _log_update(spark, p, state="ROLLED_BACK", current_table_version=None, finished_at=True)
     return {"release": p.release_version, "result": "rolled_back",
-            "restored_to": prev["current_table_version"] if prev else None, "restored": restored}
+            "restored_to": prev["current_table_version"] if prev else None, "restored": restored,
+            "rollback_method": method if restored else None}
 
 
 def run_release(spark, p: Params) -> dict:
