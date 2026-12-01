@@ -20,3 +20,9 @@ def test_alert_when_merge_fallback():
 
 def test_noop_and_plain_merge_do_not_alert():
     assert changefile_alerts([{"release": "a", "result": "noop"}, {"release": "b", "result": "complete"}]) == []
+
+
+def test_alert_when_release_was_amended():
+    out = changefile_alerts([{"release": "2026.10.5", "result": "complete", "amended": {
+        "from_pin": 239, "to_pin": 247, "rollback": {"rollback_method": "REBUILD"}}}])
+    assert len(out) == 1 and "AMENDED" in out[0] and "239 -> 247" in out[0] and "REBUILD" in out[0]

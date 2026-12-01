@@ -43,7 +43,11 @@ def changefile_alerts(applied: list[dict]) -> list[str]:
     for r in applied:
         if r.get("result") == "deferred":
             lines.append(f"{r['release']}: WAITING for the changefile ({r.get('reason')})")
-        elif r.get("fallback_reason"):
+        elif r.get("amended"):
+            a = r["amended"]
+            lines.append(f"{r['release']}: AMENDED, vendor re-marked it (pin {a['from_pin']} -> {a['to_pin']}); "
+                         f"rollback {a['rollback'].get('rollback_method')}, now {r.get('result')}")
+        if r.get("fallback_reason"):
             lines.append(f"{r['release']}: applied by MERGE, changefile not used ({r['fallback_reason']})")
     return lines
 

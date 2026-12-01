@@ -33,7 +33,10 @@ CREATE TABLE IF NOT EXISTS ${catalog}.ops.release_log (
   error                 STRING,
   method                STRING           COMMENT 'CHANGEFILE or MERGE: how the release was applied',
   fallback_reason       STRING           COMMENT 'Why the MERGE ran instead of the changefile, NULL otherwise',
-  audit                 STRING           COMMENT 'PASSED (content fingerprint matched the pinned source) or SKIPPED'
+  audit                 STRING           COMMENT 'PASSED (content fingerprint matched the pinned source) or SKIPPED',
+  amendment_count       INT              COMMENT 'How many times the vendor re-marked this release and it was re-applied',
+  amended_from_pin      BIGINT           COMMENT 'Source pin the release was applied at before the latest amendment',
+  amended_at            TIMESTAMP        COMMENT 'When the latest amendment started'
 )
 COMMENT 'One row per release run, commit marker and rollback pointer'
 TBLPROPERTIES ('delta.enableDeletionVectors' = 'true');

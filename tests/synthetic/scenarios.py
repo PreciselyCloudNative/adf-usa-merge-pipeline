@@ -788,4 +788,71 @@ def s31_remarked_baseline_is_reapplied(env: Env):
     eq(detect.run_pending(env.spark, env.p), {"applied": []}, "nothing left to do")
 
 
+class _NoRestore:
+    """A spark session whose RESTORE ... VERSION AS OF fails as it does once the version is past retention."""
+
+    def __init__(self, spark):
+        self._spark = spark
+
+    def sql(self, q, *a, **k):
+        if q.lstrip().startswith("RESTORE TABLE"):
+            raise RuntimeError(release.TIME_TRAVEL_EXPIRED + ": Cannot time travel beyond delta.deletedFileRetentionDuration")
+        return self._spark.sql(q, *a, **k)
+
+    def __getattr__(self, name):
+        return getattr(self._spark, name)
+
+
+def _two_releases(env: Env):
+    """Release 2 deletes 200-205; release 3 re-adds 200-203 (re-appeared), updates, deletes and adds. Returns the
+    snapshot table of adf_usa_current as it was after release 2."""
+    env.src_delete(200, 206)
+    env.src_insert(N, N + 4)
+    env.mark_release("2099.01.1")
+    detect.run_detect(env.spark, env.p)
+    eq(detect.run_pending(env.spark, env.p)["applied"][0]["release_seq"], 2, "release 2")
+    snap = f"{env.catalog}.{env.bronze}.snap_after_2"
+    env.sql(f"CREATE TABLE {snap} AS SELECT * FROM {env.p.current}")
+    env.src_insert(200, 204)
+    env.src_update(0, 4, "CITY = 'X'")
+    env.src_delete(300, 303)
+    env.src_insert(N + 4, N + 10)
+    env.mark_release("2099.01.2")
+    detect.run_detect(env.spark, env.p)
+    r = detect.run_pending(env.spark, env.p)["applied"][0]
+    eq(r["release_seq"], 3, "release 3")
+    check(r["counts"]["reappeared"] == 4, "release 3 re-adds 4 deleted keys")
+    return snap
+
+
+def s32_rebuild_restores_previous_state_exactly(env: Env):
+    """Rebuild-without-time-travel puts adf_usa_current back exactly as it was before the release."""
+    snap = _two_releases(env)
+    log = {r["release_seq"]: r.asDict() for r in env.sql(f"SELECT * FROM {env.p.release_log}").collect()}
+    release.rebuild_previous_state(env.spark, replace(env.p, release_version="2099.01.2"), 3, log[2])
+    cur = env.p.current
+    eq(env.sql(f"SELECT * FROM {cur} EXCEPT SELECT * FROM {snap}").count(), 0, "no extra rows or values")
+    eq(env.sql(f"SELECT * FROM {snap} EXCEPT SELECT * FROM {cur}").count(), 0, "no missing rows or values")
+
+
+def s33_remarked_release_past_retention_is_amended(env: Env):
+    """The vendor re-marks the newest release after the rollback version expired: rebuild, re-apply at the new pin,
+    record the amendment on the same release_log row."""
+    _two_releases(env)
+    env.src_delete(400, 402)
+    pin3 = env.mark_release("2099.01.2")
+    d = detect.run_detect(env.spark, env.p)
+    eq([r["action"] for r in d["remarked"]], ["amend"], "re-mark detected")
+    out = detect.run_pending(_NoRestore(env.spark), env.p)["applied"][0]
+    eq(out["result"], "complete", "re-applied")
+    eq(out["amended"]["rollback"]["rollback_method"], "REBUILD", "rolled back without time travel")
+    eq(out["counts"], {"added": 6 + 4, "updated": 4, "deleted": 3 + 2, "reappeared": 4}, "release counts at the new pin")
+    row = env.sql(f"SELECT amendment_count, source_delta_version, state FROM {env.p.release_log} "
+                  "WHERE release_version = '2099.01.2'").collect()[0]
+    eq((row[0], row[1], row[2]), (1, pin3, "COMPLETE"), "amendment recorded on the existing row")
+    gold.refresh(env.spark, env.p)
+    eq(env.gold_fingerprint("2099.01.2"), env.pinned("2099.01.2"), "release reproduces the vendor table at the new pin")
+    eq(detect.run_pending(env.spark, env.p), {"applied": []}, "nothing left to do")
+
+
 SCENARIOS = [v for k, v in sorted(globals().items()) if re.match(r"[scg]\d\d_", k)]

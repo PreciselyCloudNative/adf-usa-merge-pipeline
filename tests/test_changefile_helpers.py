@@ -45,3 +45,11 @@ def test_unknown_or_incomparable_timestamps_are_never_stale():
     assert not marker_is_stale(None, "2026-11-05T17:19:21.000Z")
     assert not marker_is_stale("2026-11-05T07:05:23.000Z", None)
     assert not marker_is_stale(datetime.datetime(2026, 11, 5), datetime.datetime(2026, 11, 6, tzinfo=datetime.timezone.utc))
+
+
+def test_compare_counts_reconciled_and_mismatch():
+    from adf_merge.changefile import compare_counts
+
+    cf = {"added": 5, "updated": 3, "deleted": 1}
+    assert compare_counts(cf, {"added": 5, "updated": 3, "deleted": 1}).endswith("reconciled")
+    assert compare_counts(cf, {"added": 5, "updated": 4, "deleted": 1}).endswith("MISMATCH")

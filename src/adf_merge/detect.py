@@ -18,7 +18,7 @@ import re
 from dataclasses import replace
 
 from adf_merge.changefile import run_release_auto
-from adf_merge.release import GateError, Params, read_source, rollback_release
+from adf_merge.release import TIME_TRAVEL_EXPIRED, GateError, Params, read_source, rollback_release
 
 VINTAGE_PROP = "precisely.data.vintage"
 COUNT_PROP = "precisely.data.count"
@@ -67,7 +67,7 @@ def parse_vintage_commits(history_rows: list[dict]) -> list[dict]:
     return sorted(out, key=lambda c: c["version"])
 
 
-RETENTION_ERROR = "DELTA_UNSUPPORTED_TIME_TRAVEL_BEYOND_DELETED_FILE_RETENTION_DURATION"
+RETENTION_ERROR = TIME_TRAVEL_EXPIRED
 _RETENTION_RE = re.compile(r"deletedFileRetentionDuration \((\d+) (\w+)\)")
 
 
@@ -286,6 +286,12 @@ def run_amendments(spark, p: Params) -> list[dict]:
             # A changefile is a delta against the previous release; the baseline has none, so reload it by MERGE.
             pp = replace(pp, use_changefile=False)
         rolled = rollback_release(spark, pp)
+        # The release keeps its release_log row; record that it was amended (a later failure leaves this in place).
+        spark.sql(
+            f"""UPDATE {p.release_log} SET amendment_count = coalesce(amendment_count, 0) + 1,
+            amended_from_pin = {log[version]['source_delta_version']}, amended_at = current_timestamp()
+            WHERE release_version = '{version}'"""
+        )
         out = run_release_auto(spark, pp)
         out["amended"] = {"from_pin": log[version]["source_delta_version"], "to_pin": label["source_delta_version"],
                           "rollback": rolled}
