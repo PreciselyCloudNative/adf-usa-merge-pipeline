@@ -10,3 +10,4 @@ derby.log
 dist/
 build/
 CLAUDE.md
+uv.lock
